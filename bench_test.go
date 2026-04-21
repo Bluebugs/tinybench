@@ -90,6 +90,18 @@ var compilers = []Compiler{
 		OutputBinary:   "./c.bin",
 		MakeArgs:       cFlags,
 	},
+	{
+		Language:       "go-spmd",
+		VersionCommand: spmdVersionCmd(),
+		Compiler:       "tinygo-spmd",
+		BinaryPath:     spmdCompilerPath(),
+		OutputBinary:   "./go-spmd.bin",
+		MakeArgs: func(testname string) []string {
+			return append(goSpmdBaseFlags, "./"+testname+"/go-spmd/main.go")
+		},
+		Env:       spmdEnv(),
+		Available: spmdAvailable,
+	},
 }
 
 func cFlags(testname string) []string {
