@@ -50,7 +50,7 @@ var goSpmdBaseFlags = []string{
 	"build",
 	"-opt=2",
 	"-llvm-features=+avx2",
-	"-o=go-spmd.bin",
+	"-o=go-spmd-bin",
 }
 
 func tinybenchDir() string {

@@ -96,7 +96,7 @@ var compilers = []Compiler{
 		VersionCommand: spmdVersionCmd(),
 		Compiler:       "tinygo-spmd",
 		BinaryPath:     spmdCompilerPath(),
-		OutputBinary:   "./go-spmd.bin",
+		OutputBinary:   "./go-spmd-bin",
 		MakeArgs: func(testname string) []string {
 			return append(goSpmdBaseFlags, "./"+testname+"/go-spmd/main.go")
 		},
