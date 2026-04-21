@@ -1,47 +1,40 @@
 # go-spmd Blockers
 
 Benchmarks where the SPMD port is currently disabled because of a compiler
-limitation in the SPMD fork. Each entry links to the per-benchmark
-`BLOCKER.md` with the reproducer, exact compiler errors, narrowing notes,
-and required fix. Re-enable a benchmark by deleting its `BLOCKER.md` once
-the listed fix lands in the fork.
+or runtime issue in the SPMD fork. Each entry links to the per-benchmark
+`BLOCKER.md` with the reproducer, exact errors/wrong output, narrowing
+notes, and required fix. Re-enable a benchmark by deleting its
+`BLOCKER.md` once the listed fix lands in the fork.
 
-Summary: **2 of 5** benchmarks are blocked. Both share the same root
-cause: field access through `Varying[*T]` (varying pointers) is not yet
-implemented in the SPMD fork's type checker and TinyGo backend. This
-is distinct from the already-implemented `*Varying[Struct]` pattern.
+Summary: **2 of 5** benchmarks are blocked.
+
+The original shared blocker (`Varying[*T]` field access not implemented)
+was resolved by the 2026-04-21 fork change, but each benchmark surfaced
+a different follow-on issue. The two remaining blockers now have
+unrelated root causes.
 
 ## n-body
 
-- **Pattern**: varying scatter into `bodies[varyingJ]` plus symmetric
-  back-write to the same slot from the inner pair loop in `advance()`
-  and `energy()`.
-- **Symptom**: `b2.x undefined (type lanes.Varying[*Planet] has no field
-  or method x)` and 9 similar errors for every struct-field access on
-  the `&bodies[varyingJ]` varying pointer.
+- **Original (resolved)**: `Varying[*Planet]` field access not implemented
+  — fixed by `docs/superpowers/specs/2026-04-21-varying-pointer-field-access-design.md`.
+- **Current**: `math.Sqrt(Varying[float64])` not supported. `lanes.Sqrt`
+  does not exist in the fork's `lanes` package; `math.Sqrt` only accepts
+  uniform `float64`.
+- **Fix**: add `lanes.Sqrt` to the fork (lowering to native SIMD sqrt
+  via `@llvm.sqrt.vN...`), then update the port to call `lanes.Sqrt`
+  instead of `math.Sqrt`.
 - **Details**: [n-body/go-spmd/BLOCKER.md](n-body/go-spmd/BLOCKER.md)
 
 ## n-body-nosqrt
 
-- **Pattern**: identical to n-body. Adds a `sqrtNewtonVarying` helper
-  that converges per-lane under a break mask — the helper itself
-  compiles cleanly in isolation; the blocker is purely the outer
-  `Varying[*Planet]` field access.
-- **Symptom**: same 13 `undefined field` errors as n-body.
+- **Original (resolved)**: same as n-body — `Varying[*Planet]` field access.
+- **Current**: port compiles cleanly AND produces a working native AVX2
+  binary, but at runtime produces `NaN` for both energy values (expected
+  `-0.169075164` / `-0.169078071`). Root cause likely a tail-mask NaN
+  leak, a `sqrtNewtonVarying` divergence, or a scatter-store mask gap.
+- **Fix**: diagnose whether the NaN originates in the varying Newton
+  iteration, the partial-mask reductions on the 5-body / 4-wide loop,
+  or the symmetric scatter-store back-write. A minimal isolation test
+  (varying sqrt alone, or pair-loop alone with simpler arithmetic)
+  would narrow it.
 - **Details**: [n-body-nosqrt/go-spmd/BLOCKER.md](n-body-nosqrt/go-spmd/BLOCKER.md)
-
-## Required fix in the SPMD fork
-
-To unblock both cells with one change:
-
-1. `go/types` selector logic: auto-deref `Varying[*T]` field selectors to
-   `Varying[fieldT]`, mirroring the existing `*Varying[T]` handling in
-   `_ext_spmd.go`.
-2. TinyGo backend: emit per-lane GEP + load/store for field access on
-   `Varying[*T]`, plus masked scatter stores for write-back when lanes
-   hold distinct pointers (the non-overlap guarantee is implicit in the
-   inner-j-strictly-greater-than-i loop structure).
-
-Once both land, `rm n-body/go-spmd/BLOCKER.md n-body-nosqrt/go-spmd/BLOCKER.md`
-re-enables the benchmarks automatically; `TestCorrectness` and
-`BenchmarkAll` pick them up without harness changes.

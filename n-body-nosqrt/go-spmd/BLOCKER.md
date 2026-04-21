@@ -1,51 +1,63 @@
-# BLOCKER: n-body-nosqrt go-spmd
+# n-body-nosqrt go-spmd: BLOCKED
 
-## Symptom
+**Status (2026-04-21):** Original blocker (`Varying[*Planet]` field access not implemented) is **resolved** by the fork change documented at `docs/superpowers/specs/2026-04-21-varying-pointer-field-access-design.md`. The port now type-checks cleanly AND compiles to a native AVX2 binary.
 
-Compiler rejects field access on `Varying[*Planet]`: `b2.x undefined (type lanes.Varying[*Planet] has no field or method x)`.
+A **different blocker** surfaced after the fix: the compiled binary runs but produces `NaN` for both energy values instead of the expected `-0.169075164` / `-0.169078071`.
 
-## Pattern
+**Symptom:**
 
-Same as `n-body/go-spmd` (Task 8). Inside `go for jRel := range nbodies - i - 1`, `j` is varying, so `&bodies[j]` yields `Varying[*Planet]`. Field access on `Varying[*T]` (auto-deref through a varying pointer) is not implemented in the SPMD fork's type checker or TinyGo backend. This blocks all symmetric pair-loop patterns.
+```
+$ go build -o /tmp/nbns-go-bin ./n-body-nosqrt/go/main.go
+$ /tmp/nbns-go-bin 50000
+-0.169075164
+-0.169078071
 
-Additionally, `sqrtNewtonVarying` adds a second concern — an inner `for` loop containing `reduce.All(...)` as its break condition, exercising the break-mask predication path for a varying-bool convergence check.
+$ PATH=../go/bin:$PATH GOEXPERIMENT=spmd \
+    ../tinygo/build/tinygo build -opt=2 -llvm-features=+avx2 \
+    -o /tmp/nbns-spmd-bin n-body-nosqrt/go-spmd/main.go
+$ /tmp/nbns-spmd-bin 50000
+NaN
+NaN
+```
 
-## Reproducer
+**Pattern:** The SPMD port compiles cleanly — `&bodies[j].x`, `.mass`, `.vx += ...` all type-check and lower to per-lane GEPs + gather/scatter through the new Case D. The runtime produces NaN, meaning somewhere in the vectorized execution:
+
+- a divide-by-zero happens on some lane (e.g., distance = 0 for inactive lanes where `j >= nbodies` in the tail iteration), AND
+- the NaN propagates through `reduce.Add` into the scalar energy.
+
+With N=5 bodies on a 4-wide AVX2 f64 register, the inner loop has 4/3/2/1 iterations — the last three are partial-mask. Possible root causes:
+
+1. **Tail-mask NaN leak**: inactive lanes compute `distance = 0`, then `1.0/distance = inf`, `inf * 0 = NaN`, which `reduce.Add` propagates. A properly-masked path would zero out inactive lanes before the reduction.
+2. **Varying Newton iteration divergence**: `sqrtNewtonVarying` may not converge correctly when some lanes have `delta * delta <= tolSq` early. The `reduce.All` convergence check might be wrong, OR the break-mask handling might emit values from diverged lanes.
+3. **Scatter-store to `bodies[j]` for inactive lanes**: if the scatter mask isn't properly propagated, inactive lanes might write to arbitrary `bodies[j]` entries (buffer overflow or wrong data).
+
+**Narrowing done so far:**
+
+- `n-body-nosqrt/go-spmd/main.go` compiles cleanly with the Task 1-8 fork changes. No type-checker or LLVM verifier errors.
+- `/tmp/nbns-spmd-bin` runs to completion (no crash); just produces wrong output.
+- The scalar `go/main.go` reference output is `-0.169075164` / `-0.169078071` — finite, not NaN.
+
+**Reproducer:**
 
 ```bash
 cd /home/cedric/work/SPMD/tinybench
 PATH=$(pwd)/../go/bin:$PATH GOEXPERIMENT=spmd \
   ../tinygo/build/tinygo build -opt=2 -llvm-features=+avx2 \
   -o /tmp/nbns-spmd-bin n-body-nosqrt/go-spmd/main.go
+/tmp/nbns-spmd-bin 50000
 ```
 
-## Compiler Errors
+**Next steps:** Isolate whether the NaN originates in:
 
-```
-n-body-nosqrt/go-spmd/main.go:48:19: b2.x undefined (type lanes.Varying[*Planet] has no field or method x)
-n-body-nosqrt/go-spmd/main.go:49:19: b2.y undefined (type lanes.Varying[*Planet] has no field or method y)
-n-body-nosqrt/go-spmd/main.go:50:19: b2.z undefined (type lanes.Varying[*Planet] has no field or method z)
-n-body-nosqrt/go-spmd/main.go:54:19: b2.mass undefined (type lanes.Varying[*Planet] has no field or method mass)
-n-body-nosqrt/go-spmd/main.go:55:19: b2.mass undefined (type lanes.Varying[*Planet] has no field or method mass)
-n-body-nosqrt/go-spmd/main.go:56:19: b2.mass undefined (type lanes.Varying[*Planet] has no field or method mass)
-n-body-nosqrt/go-spmd/main.go:58:7: b2.vx undefined (type lanes.Varying[*Planet] has no field or method vx)
-n-body-nosqrt/go-spmd/main.go:59:7: b2.vy undefined (type lanes.Varying[*Planet] has no field or method vy)
-n-body-nosqrt/go-spmd/main.go:60:7: b2.vz undefined (type lanes.Varying[*Planet] has no field or method vz)
-n-body-nosqrt/go-spmd/main.go:83:19: b2.x undefined (type lanes.Varying[*Planet] has no field or method x)
-n-body-nosqrt/go-spmd/main.go:84:19: b2.y undefined (type lanes.Varying[*Planet] has no field or method y)
-n-body-nosqrt/go-spmd/main.go:85:19: b2.z undefined (type lanes.Varying[*Planet] has no field or method z)
-n-body-nosqrt/go-spmd/main.go:88:23: b2.mass undefined (type lanes.Varying[*Planet] has no field or method mass)
-```
+1. `sqrtNewtonVarying` (simplest — add a debug `lanes.Count[float64]`-wide reduction to check if it returns finite values on a synthetic `Varying[float64]` input).
+2. The tail-iteration mask (a 5-body loop with lane-count 4 means the last inner iteration has only 1 active lane; if mask threading at `reduce.Add` treats inactive lanes as contributing `NaN`/`Inf`, the total is NaN).
+3. The scatter-store back-write.
 
-## Narrowing Done
+A minimal reproducer (varying sqrt in isolation, no scatter) would isolate root cause. Once the specific component is fixed in the fork, delete this `BLOCKER.md`.
 
-- **Varying[*T] field access (primary blocker)**: Confirmed. `&bodies[j]` where `j` is `Varying[int]` → `Varying[*Planet]` → `.x` rejected by go/types and TinyGo. Identical to n-body Task 8 blocker.
-- **`sqrtNewtonVarying` helper (secondary concern)**: COMPILES CLEANLY in isolation. A minimal file with the Newton loop (`reduce.All(delta*delta <= tolSq)` as the break condition) produced only a linker error (no `main.main`) — no type errors. `reduce.All` on a `Varying[bool]` is supported. `lanes.Abs` is absent in the fork; the `delta*delta <= tol*tol` fallback is viable and type-checks correctly.
-- **`go for` nested inside a plain `for` (outer convergence loop)**: The `sqrtNewtonVarying` helper does NOT use `go for` inside its plain `for` — it relies on scalar control flow with a `reduce.All` break. This is valid SPMD style and compiles cleanly.
+---
 
-## Next Steps
+## History
 
-The SPMD fork needs:
-1. **`Varying[*T]` field auto-deref** in go/types (`*_ext_spmd.go`) and TinyGo backend (per-lane GEP + load for each field access). This is the load-bearing fix for both `n-body` and `n-body-nosqrt`.
-2. Once (1) lands, the write-back scatter (`b2.vx += ...`) also needs per-lane masked stores, which is architecturally harder than reads.
-3. `sqrtNewtonVarying` needs no additional fork changes — it is ready to use once the outer loop compiles.
+- **2026-04-13 to 2026-04-21** — original blocker: type checker rejected `b2.x` etc. on `Varying[*Planet]` receivers. Resolved by `docs/superpowers/specs/2026-04-21-varying-pointer-field-access-design.md`.
+- **2026-04-21 forward** — new blocker: port compiles but produces NaN at runtime. Root cause TBD (tail-mask NaN leak, sqrtNewtonVarying divergence, or scatter-store mask issue).
