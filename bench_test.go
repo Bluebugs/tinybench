@@ -104,6 +104,22 @@ var compilers = []Compiler{
 	},
 }
 
+// compileWith runs c's compiler with compArgs, honoring c.BinaryPath
+// (falling back to c.Compiler) and c.Env. Returns combined output and
+// error so callers can format their own failure messages without
+// re-deriving compArgs.
+func compileWith(c *Compiler, compArgs []string) ([]byte, error) {
+	binary := c.BinaryPath
+	if binary == "" {
+		binary = c.Compiler
+	}
+	cmd := exec.Command(binary, compArgs...)
+	if c.Env != nil {
+		cmd.Env = append(os.Environ(), c.Env...)
+	}
+	return cmd.CombinedOutput()
+}
+
 func cFlags(testname string) []string {
 	linkFlags := gccLinkFlags[testname]
 	cFilepath := "./" + testname + "/c/main.c"
@@ -159,15 +175,7 @@ func BenchmarkAll(b *testing.B) {
 			ensureCompile := func(b *testing.B) {
 				onceCompile.Do(func() {
 					compArgs := compiler.MakeArgs(testname)
-					binary := compiler.BinaryPath
-					if binary == "" {
-						binary = compiler.Compiler
-					}
-					cmd := exec.Command(binary, compArgs...)
-					if compiler.Env != nil {
-						cmd.Env = append(os.Environ(), compiler.Env...)
-					}
-					out, err := cmd.CombinedOutput()
+					out, err := compileWith(&compiler, compArgs)
 					if err != nil {
 						b.Fatalf("%s: building with %s flags=%v:\n%s", testname, compiler.Compiler, compArgs, out)
 					}
