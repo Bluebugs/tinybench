@@ -15,9 +15,18 @@ import (
 type Compiler struct {
 	Language       string
 	VersionCommand *exec.Cmd
-	Compiler       string
+	Compiler       string         // display name used in subtest labels and logs; also the binary invoked when BinaryPath is empty
+	BinaryPath     string         // optional: absolute path to the binary; when empty, Compiler is used as the name
 	OutputBinary   string
 	MakeArgs       func(testname string) []string
+
+	// Optional environment for compile invocations (e.g. GOEXPERIMENT=spmd,
+	// PATH prepended with the forked Go toolchain).
+	Env []string
+
+	// Optional pre-check; if non-nil and returns false, the compiler is
+	// treated as unavailable even when VersionCommand succeeds.
+	Available func() bool
 
 	Version [3]int // 0:Major, 1:Minor, 2:Patch
 }
@@ -98,6 +107,10 @@ func BenchmarkAll(b *testing.B) {
 			b.Logf("skipping all benchmarks for compiler %q", c.Compiler)
 			continue
 		}
+		if c.Available != nil && !c.Available() {
+			b.Logf("skipping all benchmarks for compiler %q (toolchain not available)", c.Compiler)
+			continue
+		}
 		var ok bool
 		vMajor, vMinor, vPatch, ok := parseNextSemanticVersion(string(version))
 		if !ok {
@@ -134,7 +147,15 @@ func BenchmarkAll(b *testing.B) {
 			ensureCompile := func(b *testing.B) {
 				onceCompile.Do(func() {
 					compArgs := compiler.MakeArgs(testname)
-					out, err := exec.Command(compiler.Compiler, compArgs...).CombinedOutput()
+					binary := compiler.BinaryPath
+					if binary == "" {
+						binary = compiler.Compiler
+					}
+					cmd := exec.Command(binary, compArgs...)
+					if compiler.Env != nil {
+						cmd.Env = append(os.Environ(), compiler.Env...)
+					}
+					out, err := cmd.CombinedOutput()
 					if err != nil {
 						b.Fatalf("%s: building with %s flags=%v:\n%s", testname, compiler.Compiler, compArgs, out)
 					}
