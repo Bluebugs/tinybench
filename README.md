@@ -36,6 +36,47 @@ We allow:
 - [Zig](https://ziglang.org/)
 
 
+## go-spmd variant
+
+The `go-spmd` rows compare a 7th compiler: the SPMD fork of TinyGo
+(https://github.com/Bluebugs/tinygo, `spmd` branch) targeting native
+x86-64 with AVX2. Each benchmark has a `<benchmark>/go-spmd/main.go`
+port that uses `lanes.Varying[T]`, `go for`, and the `lanes` and
+`reduce` packages from the SPMD experiment to vectorize hot loops.
+Where an algorithm has no data parallelism (e.g. `fannkuch-redux`,
+`fasta`'s LCG), the port stays scalar and serves as a parity test
+for the SPMD fork on sequential code.
+
+### Toolchain discovery
+
+The harness looks for the SPMD toolchain in this order:
+
+1. Env vars: `TINYGO_SPMD` (path to the forked tinygo binary) and
+   `GOROOT_SPMD` (path to the forked Go root).
+2. Submodule fallback: `../tinygo/build/tinygo` and `../go`,
+   relative to this directory. This is the zero-config layout when
+   tinybench is checked out as a submodule of
+   https://github.com/Bluebugs/SPMD.
+
+If neither is found, `go-spmd` rows are skipped (the rest of the
+benchmark proceeds normally).
+
+### Output parity
+
+`go test -v -run TestCorrectness` compiles each benchmark with both
+stock `go` and `go-spmd`, runs both with every args case, and fails
+on any byte-level output mismatch. Run this before trusting
+`go test -v -bench=.` numbers.
+
+### Disabled ports
+
+A `<benchmark>/go-spmd/BLOCKER.md` file marks a port as disabled
+because of a known compiler issue. The harness skips disabled ports
+without aborting other benchmarks. If any blockers exist, they are
+aggregated in the top-level `BLOCKERS.md`. The SPMD source is
+preserved in place as a regression test for future fork work — to
+re-enable, just delete `BLOCKER.md`.
+
 ## Run Benchmarks
 
 ```sh
@@ -297,3 +338,10 @@ To add a new test follow these steps:
     - `<benchmark-name>/go/main.go`: Will contain a `package main` project that is compiled for the benchmark.
     - `<benchmark-name>/rust/main.rs`: Contains the Rust source code for benchmark.
     - `<benchmark-name>/zig/main.zig`: Contains the Zig source code for benchmark.
+
+#### go-spmd variant for a new benchmark
+
+A new benchmark with a `<benchmark>/go-spmd/main.go` is picked up
+automatically — same `args.txt` cases apply, no harness changes
+required. The port should produce byte-identical output to
+`<benchmark>/go/main.go` (gated by `TestCorrectness`).
