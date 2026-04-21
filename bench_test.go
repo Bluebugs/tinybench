@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -169,6 +170,11 @@ func BenchmarkAll(b *testing.B) {
 				continue // Benchmark not implemented for this language.
 			} else if err != nil {
 				b.Fatal(err)
+			}
+
+			if fileExists(filepath.Join(testDir, "BLOCKER.md")) {
+				b.Logf("%s: %s BLOCKED — see %s/BLOCKER.md", testname, compiler.Compiler, testDir)
+				continue
 			}
 
 			var onceCompile sync.Once
