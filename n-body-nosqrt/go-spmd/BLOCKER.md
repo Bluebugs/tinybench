@@ -1,10 +1,16 @@
 # n-body-nosqrt go-spmd: BLOCKED
 
-**Status (2026-04-21):** Original blocker (`Varying[*Planet]` field access not implemented) is **resolved** by the fork change documented at `docs/superpowers/specs/2026-04-21-varying-pointer-field-access-design.md`. The port now type-checks cleanly AND compiles to a native AVX2 binary.
+**Status (2026-04-22):** First fix attempt (`docs/superpowers/specs/2026-04-21-varying-local-mask-threading-design.md`) was **reverted** because it triggered a latent TinyGo backend bug (see "First attempt" below). The original NaN bug remains unresolved.
 
-A **different blocker** surfaced after the fix: the compiled binary runs but produces `NaN` for both energy values instead of the expected `-0.169075164` / `-0.169078071`.
+The port type-checks cleanly AND compiles to a native AVX2 binary, but produces `NaN` for both energy values instead of the expected `-0.169075164` / `-0.169078071`.
 
-**Symptom:**
+## Root cause (confirmed via probe isolation, 2026-04-21)
+
+Compiler bug — varying-local compound assignments (`acc += expr`) inside partial-mask `go for` iterations don't get masked at writeback. Inactive lanes' `0 * Inf = NaN` values are written unconditionally into `acc[inactive_lane]`, then `reduce.Add(acc)` propagates the NaN.
+
+Specifically: SSA `lift()` (a generic pre-SPMD pass) promotes `Varying[T]` allocas to phi-nodes and deletes the Store instructions. The SPMD predication pass runs AFTER lift and only converts `*ssa.Store` → `*ssa.SPMDStore` with mask. After lift, no Store remains for the predication pass to mask.
+
+## Symptom
 
 ```
 $ go build -o /tmp/nbns-go-bin ./n-body-nosqrt/go/main.go
@@ -17,27 +23,41 @@ $ PATH=../go/bin:$PATH GOEXPERIMENT=spmd \
     -o /tmp/nbns-spmd-bin n-body-nosqrt/go-spmd/main.go
 $ /tmp/nbns-spmd-bin 50000
 NaN
-NaN
 ```
 
-**Pattern:** The SPMD port compiles cleanly — `&bodies[j].x`, `.mass`, `.vx += ...` all type-check and lower to per-lane GEPs + gather/scatter through the new Case D. The runtime produces NaN, meaning somewhere in the vectorized execution:
+(Second print may not reach if Newton iteration in the second pass hangs on NaN inputs.)
 
-- a divide-by-zero happens on some lane (e.g., distance = 0 for inactive lanes where `j >= nbodies` in the tail iteration), AND
-- the NaN propagates through `reduce.Add` into the scalar energy.
+## First attempt (2026-04-22, REVERTED)
 
-With N=5 bodies on a 4-wide AVX2 f64 register, the inner loop has 4/3/2/1 iterations — the last three are partial-mask. Possible root causes:
+The natural fix — exclude `Varying[T]` allocas from `lift()` so their stores survive to the predication pass — was implemented (commits `238e6bd`, `68a5c87` in x-tools-spmd; `c7d976a` in tinygo) and the n-body-nosqrt-specific tests passed. But the regression sweep revealed a latent TinyGo bug: `createSPMDStore` for `Varying[byte]` addresses emits `@llvm.masked.scatter.v32i8.v4p0` — value vector has 32 byte lanes (AVX2 byte-width) but the address vector has only 4 pointer lanes (default int-width SPMD lane count). LLVM verifier rejects.
 
-1. **Tail-mask NaN leak**: inactive lanes compute `distance = 0`, then `1.0/distance = inf`, `inf * 0 = NaN`, which `reduce.Add` propagates. A properly-masked path would zero out inactive lanes before the reduction.
-2. **Varying Newton iteration divergence**: `sqrtNewtonVarying` may not converge correctly when some lanes have `delta * delta <= tolSq` early. The `reduce.All` convergence check might be wrong, OR the break-mask handling might emit values from diverged lanes.
-3. **Scatter-store to `bodies[j]` for inactive lanes**: if the scatter mask isn't properly propagated, inactive lanes might write to arbitrary `bodies[j]` entries (buffer overflow or wrong data).
+This broke 13 compile tests and 8 run tests (`to-upper`, `lo-clamp`, etc. — all SPMD code using sub-int varying types). Fix was reverted; baseline restored.
 
-**Narrowing done so far:**
+**See revert commits:**
+- `7b35f48` x-tools-spmd: Revert "fix: prevent lanes.Varying[T] allocas from being lifted to phi-nodes"
+- `2d6d235` x-tools-spmd: Revert "test: add failing test for Varying[T] alloca lift bug ..."
+- `c4c424c` tinygo: Revert "test: add TDD red baseline for varying-local mask threading ..."
 
-- `n-body-nosqrt/go-spmd/main.go` compiles cleanly with the Task 1-8 fork changes. No type-checker or LLVM verifier errors.
-- `/tmp/nbns-spmd-bin` runs to completion (no crash); just produces wrong output.
-- The scalar `go/main.go` reference output is `-0.169075164` / `-0.169078071` — finite, not NaN.
+## Required fix (next attempt — broadened scope)
 
-**Reproducer:**
+Two changes must land together:
+
+1. **Lift guard** (the original fix from spec `2026-04-21-varying-local-mask-threading-design.md`): exclude varying allocas from lift so the predication pass can thread masks. Per-element-type narrowing won't work because n-body-nosqrt uses Varying[float64] and the to-upper / lo-clamp regressions are byte-width — they need different fixes.
+
+2. **TinyGo `createSPMDStore` lane-count fix**: when the address operand is a `<N x ptr>` vector and the value operand is a `<M x T>` vector with M ≠ N, the scatter intrinsic must use M (the actual data lane count derived from the value type), not N (the default SPMD lane count from the loop context). This affects all sub-int varying types (`Varying[byte]`, `Varying[int8]`, `Varying[int16]`).
+
+Diagnosis of the byte-scatter bug:
+- Looking at `tinygo/compiler/spmd.go createSPMDStore`, the lane count likely comes from `b.spmdLoopState` / `loop.LaneCount` (default int-width: 4 on AVX2).
+- For a value of type `<32 x i8>`, the address vector should have 32 elements, not 4.
+- Either the per-lane GEP construction needs to use the value's element count, or the address must be widened/repeated.
+
+A new spec/plan should brainstorm both fixes together. Likely a 2-part plan:
+- Part A: Fix `createSPMDStore` (and `createSPMDLoad` symmetrically) to derive the address vector size from the value vector size.
+- Part B: Apply the lift guard.
+
+Without Part A, Part B regresses to-upper et al. With both, n-body-nosqrt unblocks.
+
+## Reproducer
 
 ```bash
 cd /home/cedric/work/SPMD/tinybench
@@ -47,17 +67,10 @@ PATH=$(pwd)/../go/bin:$PATH GOEXPERIMENT=spmd \
 /tmp/nbns-spmd-bin 50000
 ```
 
-**Next steps:** Isolate whether the NaN originates in:
-
-1. `sqrtNewtonVarying` (simplest — add a debug `lanes.Count[float64]`-wide reduction to check if it returns finite values on a synthetic `Varying[float64]` input).
-2. The tail-iteration mask (a 5-body loop with lane-count 4 means the last inner iteration has only 1 active lane; if mask threading at `reduce.Add` treats inactive lanes as contributing `NaN`/`Inf`, the total is NaN).
-3. The scatter-store back-write.
-
-A minimal reproducer (varying sqrt in isolation, no scatter) would isolate root cause. Once the specific component is fixed in the fork, delete this `BLOCKER.md`.
-
 ---
 
 ## History
 
 - **2026-04-13 to 2026-04-21** — original blocker: type checker rejected `b2.x` etc. on `Varying[*Planet]` receivers. Resolved by `docs/superpowers/specs/2026-04-21-varying-pointer-field-access-design.md`.
-- **2026-04-21 forward** — new blocker: port compiles but produces NaN at runtime. Root cause TBD (tail-mask NaN leak, sqrtNewtonVarying divergence, or scatter-store mask issue).
+- **2026-04-21 forward** — second blocker: NaN runtime output from unmasked varying-local writeback in partial-mask iterations. Diagnosis spec at `docs/superpowers/specs/2026-04-21-varying-local-mask-threading-design.md`.
+- **2026-04-22** — first attempt reverted; latent TinyGo `createSPMDStore` lane-count bug surfaced. Next attempt requires both the lift guard AND the createSPMDStore fix.

@@ -28,13 +28,21 @@ unrelated root causes.
 ## n-body-nosqrt
 
 - **Original (resolved)**: same as n-body — `Varying[*Planet]` field access.
-- **Current**: port compiles cleanly AND produces a working native AVX2
-  binary, but at runtime produces `NaN` for both energy values (expected
-  `-0.169075164` / `-0.169078071`). Root cause likely a tail-mask NaN
-  leak, a `sqrtNewtonVarying` divergence, or a scatter-store mask gap.
-- **Fix**: diagnose whether the NaN originates in the varying Newton
-  iteration, the partial-mask reductions on the 5-body / 4-wide loop,
-  or the symmetric scatter-store back-write. A minimal isolation test
-  (varying sqrt alone, or pair-loop alone with simpler arithmetic)
-  would narrow it.
+- **Diagnosis (2026-04-21)**: SSA `lift()` (a generic pre-SPMD pass)
+  promotes `Varying[T]` allocas to phi-nodes BEFORE the SPMD predication
+  pass runs, deleting Store instructions. The predication pass then has
+  nothing to mask, and partial-mask `go for` iterations write inactive
+  lanes' NaN/Inf values unconditionally into the accumulator. Confirmed
+  via probe isolation in
+  `docs/superpowers/specs/2026-04-21-varying-local-mask-threading-design.md`.
+- **First fix attempt (2026-04-22, REVERTED)**: a one-line lift guard
+  (skip varying allocas) unblocked n-body-nosqrt but exposed a latent
+  TinyGo bug in `createSPMDStore` for `Varying[byte]` addresses
+  (`@llvm.masked.scatter.v32i8.v4p0` — value lane count vs address
+  lane count mismatch). Broke 13 compile + 8 run tests
+  (`to-upper`, `lo-clamp`, etc.). Reverted.
+- **Required fix (next attempt)**: two changes must land together —
+  (a) the lift guard, AND (b) `createSPMDStore` lane-count derivation
+  from the value vector type (not the loop's default int-width).
+  Without (b), (a) regresses sub-int varying types.
 - **Details**: [n-body-nosqrt/go-spmd/BLOCKER.md](n-body-nosqrt/go-spmd/BLOCKER.md)
