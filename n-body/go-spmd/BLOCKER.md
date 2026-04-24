@@ -1,40 +1,59 @@
 # n-body go-spmd: BLOCKED
 
-**Status (2026-04-21):** Original blocker (`Varying[*Planet]` field access not implemented) is **resolved** by the fork change documented at `docs/superpowers/specs/2026-04-21-varying-pointer-field-access-design.md`. The port now type-checks cleanly — `b2.x`, `b2.mass`, `b2.vx += ...` all compile.
+**Status (2026-04-22):** Two original blockers are **resolved**:
+1. `Varying[*Planet]` field access not implemented (resolved 2026-04-21 by `docs/superpowers/specs/2026-04-21-varying-pointer-field-access-design.md`).
+2. `math.Sqrt(varying float64)` not supported (resolved 2026-04-22 by `docs/superpowers/specs/2026-04-22-lanes-fp-math-primitives-design.md`; the port now calls `lanes.Sqrt`).
 
-A **different blocker** surfaced after the fix: `math.Sqrt(varying float64)` is not supported. `lanes.Sqrt` is not yet provided by the fork's `lanes` package, and `math.Sqrt` only accepts `uniform float64`.
+The port type-checks and compiles cleanly. A **third blocker** remains: at runtime the binary produces `NaN` for both energy values instead of the expected `-0.169075164` / `-0.169078071`.
 
-**Symptom:**
+This is the **same root cause** as `n-body-nosqrt/go-spmd`'s NaN issue: SSA `lift()` promotes `Varying[T]` allocas (the per-pair accumulators `dvx`, `dvy`, `dvz`, `ej`) to phi-nodes BEFORE the SPMD predication pass runs. The Store instructions get deleted; the predication pass has nothing to mask. In partial-mask iterations of the inner pair loop (5 bodies × 4-wide AVX2 = 4/3/2/1 active lanes), inactive lanes compute `0 * Inf = NaN` (from `1.0 / distance` where distance is 0 on inactive lanes), and that NaN is unconditionally written into `acc[inactive_lane]`. `reduce.Add` then propagates NaN into the scalar energy.
+
+A first attempt to fix this in `2026-04-21-varying-local-mask-threading-design.md` was reverted because the proposed lift guard exposed a latent TinyGo `createSPMDStore` bug with `Varying[byte]` (lane-count mismatch in scatter intrinsics). See that spec's "First attempt" section for full details.
+
+## Symptom
 
 ```
-n-body/go-spmd/main.go:35:26: cannot use distanceSquared (variable of type lanes.Varying[float64]) as float64 value in argument to math.Sqrt: cannot assign varying expression to uniform variable
-n-body/go-spmd/main.go:69:26: cannot use dx * dx + dy * dy + dz * dz (value of type lanes.Varying[float64]) as float64 value in argument to math.Sqrt: cannot assign varying expression to uniform variable
+$ go build -o /tmp/nb-go-bin ./n-body/go/main.go
+$ /tmp/nb-go-bin 50000
+-0.169075164
+-0.169078071
+
+$ PATH=../go/bin:$PATH GOEXPERIMENT=spmd \
+    ../tinygo/build/tinygo build -opt=2 -llvm-features=+avx2 \
+    -o /tmp/nb-spmd-bin n-body/go-spmd/main.go
+$ /tmp/nb-spmd-bin 50000
+NaN
+NaN
 ```
 
-**Pattern:** `math.Sqrt` called with a varying argument inside the inner SPMD pair loop — in `advance()` (line 35) and `energy()` (line 69).
-
-**Reproducer:**
+## Reproducer
 
 ```bash
 cd /home/cedric/work/SPMD/tinybench
 PATH=$(pwd)/../go/bin:$PATH GOEXPERIMENT=spmd \
   ../tinygo/build/tinygo build -opt=2 -llvm-features=+avx2 \
   -o /tmp/nb-spmd-bin n-body/go-spmd/main.go
+/tmp/nb-spmd-bin 50000
 ```
 
-**Next steps:**
+## Required fix (next attempt — broadened scope)
 
-Either:
+Two changes must land together:
 
-1. **Add `lanes.Sqrt(Varying[float64]) Varying[float64]`** to the fork's `lanes` package, with TinyGo backend lowering to the appropriate SIMD sqrt instruction (`@llvm.sqrt.vNf64` or `vsqrtpd` on x86 / `f64x2.sqrt` / `f32x4.sqrt` on WASM). Then change the port to call `lanes.Sqrt` instead of `math.Sqrt`. The `n-body-nosqrt` port's `sqrtNewtonVarying` demonstrates a user-space alternative, but a native intrinsic is faster and cleaner.
+1. **Lift guard** (the original fix from `2026-04-21-varying-local-mask-threading-design.md`): exclude `Varying[T]` allocas from `lift()` so the predication pass can thread masks.
 
-2. **Port to Newton iteration inline** (mirroring `n-body-nosqrt/go-spmd/main.go`). Correct output is available in the `go` (scalar) variant for reference: `-0.169075164` / `-0.169078071` for args=50000. But this would make n-body redundant with n-body-nosqrt — prefer option 1.
+2. **TinyGo `createSPMDStore` lane-count fix**: when the address operand is a `<N x ptr>` vector and the value operand is a `<M x T>` vector with M ≠ N, the scatter intrinsic must use M (the actual data lane count derived from the value type), not N (the default SPMD lane count from the loop context). This affects `Varying[byte]`, `Varying[int8]`, `Varying[int16]`.
 
-Option 1 is tracked as follow-up work. Delete this `BLOCKER.md` once `lanes.Sqrt` lands and the port is updated.
+A new spec/plan should brainstorm both fixes together. Likely a 2-part plan:
+- Part A: Fix `createSPMDStore` (and `createSPMDLoad` symmetrically) to derive the address vector size from the value vector size.
+- Part B: Apply the lift guard.
+
+Without Part A, Part B regresses sub-int varying types (`to-upper`, `lo-clamp`, etc.). With both, `n-body` AND `n-body-nosqrt` unblock simultaneously.
 
 ---
 
 ## History
 
-- **2026-04-13 to 2026-04-21** — original blocker: type checker rejected `b2.x` etc. on `Varying[*Planet]` receivers. Resolved by `docs/superpowers/specs/2026-04-21-varying-pointer-field-access-design.md`.
-- **2026-04-21 forward** — new blocker: missing `lanes.Sqrt`.
+- **2026-04-13 to 2026-04-21** — first blocker: `Varying[*Planet]` field access not implemented. Resolved by the Varying[*Struct] field access feature.
+- **2026-04-21** — second blocker: `math.Sqrt(Varying[float64])` not supported.
+- **2026-04-22** — second blocker resolved by adding `lanes.Sqrt` (this commit). Third blocker surfaces: runtime NaN from unmasked varying-local writeback in partial-mask iterations. Same root cause as `n-body-nosqrt/go-spmd` — both unblock together once the varying-local mask threading fix lands.

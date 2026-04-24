@@ -8,21 +8,22 @@ notes, and required fix. Re-enable a benchmark by deleting its
 
 Summary: **2 of 5** benchmarks are blocked.
 
-The original shared blocker (`Varying[*T]` field access not implemented)
-was resolved by the 2026-04-21 fork change, but each benchmark surfaced
-a different follow-on issue. The two remaining blockers now have
-unrelated root causes.
+After the 2026-04-21 `Varying[*T]` field access fix and the 2026-04-22
+`lanes.Sqrt` addition, both remaining blockers now share the same root
+cause: the varying-local mask threading bug in SSA `lift()`. Both
+benchmarks unblock together once that fix lands (with its required
+companion TinyGo `createSPMDStore` lane-count fix).
 
 ## n-body
 
-- **Original (resolved)**: `Varying[*Planet]` field access not implemented
-  — fixed by `docs/superpowers/specs/2026-04-21-varying-pointer-field-access-design.md`.
-- **Current**: `math.Sqrt(Varying[float64])` not supported. `lanes.Sqrt`
-  does not exist in the fork's `lanes` package; `math.Sqrt` only accepts
-  uniform `float64`.
-- **Fix**: add `lanes.Sqrt` to the fork (lowering to native SIMD sqrt
-  via `@llvm.sqrt.vN...`), then update the port to call `lanes.Sqrt`
-  instead of `math.Sqrt`.
+- **First two blockers (resolved)**:
+  1. `Varying[*Planet]` field access — fixed 2026-04-21.
+  2. `math.Sqrt(Varying[float64])` not supported — fixed 2026-04-22 by
+     adding `lanes.Sqrt`; the port now calls `lanes.Sqrt(distanceSquared)`.
+- **Current (third blocker)**: same as `n-body-nosqrt` — runtime NaN
+  from unmasked varying-local writeback in partial-mask iterations.
+  Both benchmarks share this root cause and will unblock together.
+- **Required fix**: see `n-body-nosqrt` entry below.
 - **Details**: [n-body/go-spmd/BLOCKER.md](n-body/go-spmd/BLOCKER.md)
 
 ## n-body-nosqrt

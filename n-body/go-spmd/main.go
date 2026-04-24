@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"lanes"
-	"math"
 	"os"
 	"reduce"
 	"strconv"
@@ -32,7 +31,7 @@ func advance(nbodies int, bodies []Planet, dt float64) {
 			dy := b.y - b2.y
 			dz := b.z - b2.z
 			distanceSquared := dx*dx + dy*dy + dz*dz
-			distance := math.Sqrt(distanceSquared)
+			distance := lanes.Sqrt(distanceSquared)
 			mag := dt / (distanceSquared * distance)
 			dvx += dx * b2.mass * mag
 			dvy += dy * b2.mass * mag
@@ -66,7 +65,7 @@ func energy(nbodies int, bodies []Planet) float64 {
 			dx := b.x - b2.x
 			dy := b.y - b2.y
 			dz := b.z - b2.z
-			distance := math.Sqrt(dx*dx + dy*dy + dz*dz)
+			distance := lanes.Sqrt(dx*dx + dy*dy + dz*dz)
 			ej += (b.mass * b2.mass) / distance
 		}
 		e -= reduce.Add(ej)
